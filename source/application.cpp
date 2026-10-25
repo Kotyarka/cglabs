@@ -8,8 +8,15 @@
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace application {
 
@@ -75,12 +82,36 @@ void resetObjects() {
 }
 
 VkShaderModule loadShaderModule(const char path[]) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    const size_t size = file.tellg();
+    std::filesystem::path shader_path(path);
+#ifdef _WIN32
+    std::vector<wchar_t> executable_path(32768);
+    const DWORD length = GetModuleFileNameW(nullptr, executable_path.data(),
+                                           static_cast<DWORD>(executable_path.size()));
+    if (length == 0 || length >= executable_path.size()) {
+        std::cerr << "Failed to locate executable\n";
+        return VK_NULL_HANDLE;
+    }
+    shader_path = std::filesystem::path(executable_path.data()).parent_path() / shader_path;
+#endif
+    std::ifstream file(shader_path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        std::cerr << "Failed to open shader: " << path << '\n';
+        return VK_NULL_HANDLE;
+    }
+    const auto file_length = file.tellg();
+    if (file_length <= 0 || file_length % sizeof(uint32_t) != 0) {
+        std::cerr << "Invalid shader size: " << path << '\n';
+        return VK_NULL_HANDLE;
+    }
+    const size_t size = static_cast<size_t>(file_length);
     std::vector<uint32_t> buffer(size / sizeof(uint32_t));
 
     file.seekg(0);
     file.read(reinterpret_cast<char*>(buffer.data()), size);
+    if (!file) {
+        std::cerr << "Failed to read shader: " << path << '\n';
+        return VK_NULL_HANDLE;
+    }
     file.close();
 
     VkShaderModuleCreateInfo info{
