@@ -31,7 +31,8 @@ struct PointLight {
 struct SpotLight {
     vec4 position;
     vec4 color;
-    vec4 direction_angle;
+    vec4 direction;
+    vec4 angles;
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer PointLights {
@@ -121,6 +122,37 @@ void main() {
             V,
             light_energy
         );
+    }
+
+    for (uint i = 0; i < scene_uniforms.light_counts.y; ++i) {
+        SpotLight light = spot_lights[i];
+
+        vec3 to_light = light.position.xyz - world_position;
+        float distance_squared = dot(to_light, to_light);
+        vec3 L = safeNormalize(to_light);
+        vec3 axis = safeNormalize(light.direction.xyz);
+
+        // Both axis and -L point away from the source. theta is a cosine.
+        float theta = dot(axis, -L);
+        float inner_cos = cos(radians(light.angles.x));
+        float outer_cos = cos(radians(light.angles.y));
+
+        float cone_factor;
+        if (inner_cos > outer_cos) {
+            cone_factor = clamp(
+                (theta - outer_cos) / (inner_cos - outer_cos),
+                0.0, 1.0
+            );
+        } else {
+            // Equal angles give a hard edge without division by zero.
+            cone_factor = theta >= outer_cos ? 1.0 : 0.0;
+        }
+
+        float attenuation = 1.0 / max(distance_squared, 0.000001);
+        vec3 light_energy = light.color.rgb * light.color.w *
+                            attenuation * cone_factor;
+
+        direct_light += blinnPhong(N, L, V, light_energy);
     }
 
     vec3 ambient_light =

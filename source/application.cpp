@@ -61,17 +61,16 @@ struct alignas(16) PointLight {
 };
 
 struct alignas(16) SpotLight {
-    float position[4];
-    float color[4];
-
-    // XYZ — направление, W — угол.
-    float direction_angle[4];
+    float position[4];  // XYZ — мировая позиция.
+    float color[4];     // RGB — цвет, W — интенсивность.
+    float direction[4]; // XYZ — направление лучей.
+    float angles[4];    // X — внутренний угол, Y — внешний.
 };
 
 static_assert(sizeof(SceneUniforms) == 144);
 static_assert(sizeof(ModelUniforms) == 96);
 static_assert(sizeof(PointLight) == 32);
-static_assert(sizeof(SpotLight) == 48);
+static_assert(sizeof(SpotLight) == 64);
 
 VkBuffer vk_vertex_buffer{};
 VmaAllocation vk_vertex_buffer_allocation{};
@@ -94,6 +93,10 @@ Buffer spot_lights_buffer;
 std::vector<PointLight> point_lights;
 
 size_t point_lights_capacity = 1;
+
+std::vector<SpotLight> spot_lights;
+
+size_t spot_lights_capacity = 1;
 
 VkDescriptorSet scene_descriptor_set{};
 VkDescriptorSet model_descriptor_sets[2]{};
@@ -323,6 +326,58 @@ bool uploadPointLights() {
         bytes
     );
 
+    return true;
+}
+
+bool uploadSpotLights() {
+    auto& context = graphics::internal::context;
+
+    if (spot_lights.empty()) {
+        return true;
+    }
+
+    const VkDeviceSize bytes =
+        VkDeviceSize(spot_lights.size()) * sizeof(SpotLight);
+
+    if (spot_lights.size() > spot_lights_capacity) {
+        Buffer new_buffer{};
+
+        if (!createBuffer(
+                new_buffer,
+                bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            )) {
+            destroyBuffer(new_buffer);
+            std::cerr << "Failed to grow spot light buffer\n";
+            return false;
+        }
+
+        destroyBuffer(spot_lights_buffer);
+        spot_lights_buffer = new_buffer;
+        spot_lights_capacity = spot_lights.size();
+
+        const VkDescriptorBufferInfo buffer_info{
+            .buffer = spot_lights_buffer.handle,
+            .offset = 0,
+            .range = bytes,
+        };
+
+        const VkWriteDescriptorSet write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = scene_descriptor_set,
+            .dstBinding = 2,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &buffer_info,
+        };
+
+        vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+    }
+
+    std::memcpy(spot_lights_buffer.memory, spot_lights.data(),
+                static_cast<size_t>(bytes));
+    vmaFlushAllocation(context.allocator, spot_lights_buffer.allocation,
+                       0, bytes);
     return true;
 }
 
@@ -944,6 +999,89 @@ void update(double time) {
             ++i;
         }
     }
+
+    ImGui::SeparatorText("Spot lights");
+
+    if (ImGui::Button("Add spot light")) {
+        SpotLight light{
+            {0.0f, 2.0f, 3.0f, 1.0f},
+            {1.0f, 1.0f, 1.0f, 1.0f},
+            {0.0f, -2.0f, -3.0f, 0.0f},
+            {20.0f, 30.0f, 0.0f, 0.0f}
+        };
+
+        spot_lights.push_back(light);
+    }
+
+    for (int i = 0; i < static_cast<int>(spot_lights.size()); ) {
+        ImGui::PushID("Spot light");
+        ImGui::PushID(i);
+
+        ImGui::Text("Spot light %d", i + 1);
+
+        SpotLight& light = spot_lights[i];
+
+        ImGui::SliderFloat3(
+            "Position",
+            light.position,
+            -10.0f,
+            10.0f
+        );
+
+        ImGui::SliderFloat3(
+            "Direction",
+            light.direction,
+            -5.0f,
+            5.0f
+        );
+
+        ImGui::ColorEdit3(
+            "Color",
+            light.color
+        );
+
+        ImGui::SliderFloat(
+            "Intensity",
+            &light.color[3],
+            0.0f,
+            20.0f
+        );
+
+        ImGui::SliderFloat(
+            "Inner angle",
+            &light.angles[0],
+            0.0f,
+        89.0f,
+        "%.1f",
+        ImGuiSliderFlags_AlwaysClamp
+        );
+
+        ImGui::SliderFloat(
+            "Outer angle",
+            &light.angles[1],
+            0.0f,
+        89.0f,
+        "%.1f",
+        ImGuiSliderFlags_AlwaysClamp
+        );
+
+        if (light.angles[1] < light.angles[0]) {
+            light.angles[1] = light.angles[0];
+        }
+
+        const bool remove = ImGui::Button("Remove");
+
+        ImGui::Separator();
+
+        ImGui::PopID();
+        ImGui::PopID();
+
+        if (remove) {
+            spot_lights.erase(spot_lights.begin() + i);
+        } else {
+            ++i;
+        }
+    }
     ImGui::SeparatorText("Projection");
     ImGui::RadioButton("Perspective", &projection_type, 0);
     ImGui::RadioButton("Orthographic", &projection_type, 1);
@@ -1004,6 +1142,7 @@ void render(const graphics::internal::FrameData& fd) {
     const math::Matrix4 view_projection = projection * view;
 
     const bool point_lights_ready = uploadPointLights();
+    const bool spot_lights_ready = uploadSpotLights();
 
     SceneUniforms scene_data{};
     std::memcpy(scene_data.view_projection, view_projection.elements,
@@ -1014,12 +1153,14 @@ void render(const graphics::internal::FrameData& fd) {
         scene_data.light_color[component] = light_color[component] * light_intensity;
         scene_data.ambient[component] = ambient_color[component] * ambient_intensity;
     }
-    // Storage buffers are bound, but tasks 2 and 3 add their active lights.
+    // Only successfully uploaded records may be read by the shaders.
     scene_data.light_counts[0] = point_lights_ready
         ? static_cast<uint32_t>(point_lights.size())
         : 0;
 
-    scene_data.light_counts[1] = 0;
+    scene_data.light_counts[1] = spot_lights_ready
+        ? static_cast<uint32_t>(spot_lights.size())
+        : 0;
     std::memcpy(scene_buffer.memory, &scene_data, sizeof(scene_data));
     vmaFlushAllocation(context.allocator, scene_buffer.allocation, 0, sizeof(scene_data));
 
