@@ -35,17 +35,43 @@ constexpr uint32_t indices[] = {
     3,4,0, 3,1,4, 3,5,1, 3,0,5
 };
 
-struct alignas(16) GlobalUniforms {
-    float model[16];
+struct alignas(16) SceneUniforms {
     float view_projection[16];
 
     float camera_position[4];
     float light_direction[4];
     float light_color[4];
     float ambient[4];
+
+    // X — количество точечных источников.
+    // Y — количество прожекторов.
+    uint32_t light_counts[4];
+};
+
+struct alignas(16) ModelUniforms {
+    float model[16];
+
     float albedo[4];
     float specular_shininess[4];
 };
+
+struct alignas(16) PointLight {
+    float position[4];
+    float color[4];
+};
+
+struct alignas(16) SpotLight {
+    float position[4];
+    float color[4];
+
+    // XYZ — направление, W — угол.
+    float direction_angle[4];
+};
+
+static_assert(sizeof(SceneUniforms) == 144);
+static_assert(sizeof(ModelUniforms) == 96);
+static_assert(sizeof(PointLight) == 32);
+static_assert(sizeof(SpotLight) == 48);
 
 VkBuffer vk_vertex_buffer{};
 VmaAllocation vk_vertex_buffer_allocation{};
@@ -53,11 +79,23 @@ Vertex* vk_vertex_buffer_memory{};
 VkBuffer vk_index_buffer{};
 VmaAllocation vk_index_buffer_allocation{};
 uint32_t* vk_index_buffer_memory{};
-VkBuffer vk_uniform_buffer_global[2]{};
-VmaAllocation vk_uniform_buffer_global_allocation[2]{};
-GlobalUniforms* vk_uniform_buffer_global_memory[2]{};
-VkDescriptorSet vk_descriptor_set[2]{};
-VkDescriptorSetLayout vk_descriptor_set_layout{};
+struct Buffer {
+    VkBuffer handle{};
+    VmaAllocation allocation{};
+    void* memory{};
+};
+
+Buffer scene_buffer;
+Buffer model_buffers[2];
+
+Buffer point_lights_buffer;
+Buffer spot_lights_buffer;
+
+VkDescriptorSet scene_descriptor_set{};
+VkDescriptorSet model_descriptor_sets[2]{};
+
+VkDescriptorSetLayout scene_descriptor_layout{};
+VkDescriptorSetLayout model_descriptor_layout{};
 VkDescriptorPool vk_descriptor_pool{};
 VkPipelineLayout vk_pipeline_layout{};
 VkPipeline vk_pipeline{};
@@ -163,6 +201,59 @@ math::Matrix4 modelMatrix(int index) {
            math::Matrix4::scale(object.scale[0], object.scale[1], object.scale[2]);
 }
 
+bool createBuffer(
+    Buffer& buffer,
+    VkDeviceSize size,
+    VkBufferUsageFlags usage
+) {
+    auto& context = graphics::internal::context;
+
+    const VkBufferCreateInfo buffer_info{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+
+    const VmaAllocationCreateInfo allocation_info{
+        .flags =
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO,
+    };
+
+    if (vmaCreateBuffer(
+            context.allocator,
+            &buffer_info,
+            &allocation_info,
+            &buffer.handle,
+            &buffer.allocation,
+            nullptr
+        ) != VK_SUCCESS) {
+        return false;
+    }
+
+    if (vmaMapMemory(
+            context.allocator,
+            buffer.allocation,
+            &buffer.memory
+        ) != VK_SUCCESS) {
+        return false;
+    }
+
+    return true;
+}
+
+void destroyBuffer(Buffer& buffer) {
+    auto& context = graphics::internal::context;
+    if (buffer.memory) {
+        vmaUnmapMemory(context.allocator, buffer.allocation);
+    }
+    if (buffer.handle) {
+        vmaDestroyBuffer(context.allocator, buffer.handle, buffer.allocation);
+    }
+    buffer = {};
+}
+
 math::Matrix4 cameraViewMatrix() {
     const float rx = math::radians(camera_rotation[0]);
     const float ry = math::radians(camera_rotation[1]);
@@ -256,109 +347,278 @@ bool initialize() {
     memcpy(vk_index_buffer_memory, indices, sizeof(indices));
     vmaFlushAllocation(context.allocator, vk_index_buffer_allocation, 0, sizeof(indices));
 
-    const VkBufferCreateInfo global_uniform_buffer = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = (sizeof(GlobalUniforms) + 0xf) & ~VkDeviceSize(0xf),
-        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-    };
-    const VmaAllocationCreateInfo global_uniform_buffer_allocation = {
-        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                 VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-    for (int i=0; i<2; ++i) {
-        if (vmaCreateBuffer(context.allocator, &global_uniform_buffer, &global_uniform_buffer_allocation,
-                            &vk_uniform_buffer_global[i], &vk_uniform_buffer_global_allocation[i], nullptr) != VK_SUCCESS) {
-            std::cerr << "Failed to create and allocate uniform buffer\n";
-            shutdown();
-            return false;
-        }
-        if (vmaMapMemory(context.allocator, vk_uniform_buffer_global_allocation[i],
-                         (void**)&vk_uniform_buffer_global_memory[i]) != VK_SUCCESS) {
-            std::cerr << "Failed to map uniform buffer memory\n";
+    if (!createBuffer(
+            scene_buffer,
+            sizeof(SceneUniforms),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+        )) {
+        std::cerr << "Failed to create scene buffer\n";
+        shutdown();
+        return false;
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        if (!createBuffer(
+                model_buffers[i],
+                sizeof(ModelUniforms),
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+            )) {
+            std::cerr << "Failed to create model buffer\n";
             shutdown();
             return false;
         }
     }
 
-    const VkDescriptorSetLayoutBinding descriptor_set_bindings[] = {
+    if (!createBuffer(
+            point_lights_buffer,
+            sizeof(PointLight),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        ) ||
+        !createBuffer(
+            spot_lights_buffer,
+            sizeof(SpotLight),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        )) {
+        std::cerr << "Failed to create light buffers\n";
+        shutdown();
+        return false;
+    }
+
+    std::memset(
+        point_lights_buffer.memory,
+        0,
+        sizeof(PointLight)
+    );
+
+    std::memset(
+        spot_lights_buffer.memory,
+        0,
+        sizeof(SpotLight)
+    );
+
+    vmaFlushAllocation(
+        context.allocator,
+        point_lights_buffer.allocation,
+        0,
+        sizeof(PointLight)
+    );
+
+    vmaFlushAllocation(
+        context.allocator,
+        spot_lights_buffer.allocation,
+        0,
+        sizeof(SpotLight)
+    );
+
+    const VkDescriptorSetLayoutBinding scene_bindings[] = {
         {
             .binding = 0,
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             .descriptorCount = 1,
-            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            .stageFlags =
+                VK_SHADER_STAGE_VERTEX_BIT |
+                VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+        {
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+        {
+            .binding = 2,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
         },
     };
-    const VkDescriptorSetLayoutCreateInfo descriptor_set_layout = {
+
+    const VkDescriptorSetLayoutCreateInfo scene_layout_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = sizeof(descriptor_set_bindings) / sizeof(descriptor_set_bindings[0]),
-        .pBindings = descriptor_set_bindings,
+        .bindingCount = 3,
+        .pBindings = scene_bindings,
     };
-    if (vkCreateDescriptorSetLayout(context.device, &descriptor_set_layout, nullptr,
-                                    &vk_descriptor_set_layout) != VK_SUCCESS) {
-        std::cerr << "Failed to create descriptor set layout\n";
+
+    if (vkCreateDescriptorSetLayout(
+            context.device,
+            &scene_layout_info,
+            nullptr,
+            &scene_descriptor_layout
+        ) != VK_SUCCESS) {
+        std::cerr << "Failed to create scene descriptor layout\n";
         shutdown();
         return false;
     }
-    const VkDescriptorPoolSize descriptor_pool_sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+
+    const VkDescriptorSetLayoutBinding model_binding{
+        .binding = 0,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags =
+            VK_SHADER_STAGE_VERTEX_BIT |
+            VK_SHADER_STAGE_FRAGMENT_BIT,
     };
-    const VkDescriptorPoolCreateInfo descriptor_pool = {
+
+    const VkDescriptorSetLayoutCreateInfo model_layout_info{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1,
+        .pBindings = &model_binding,
+    };
+
+    if (vkCreateDescriptorSetLayout(
+            context.device,
+            &model_layout_info,
+            nullptr,
+            &model_descriptor_layout
+        ) != VK_SUCCESS) {
+        std::cerr << "Failed to create model descriptor layout\n";
+        shutdown();
+        return false;
+    }
+
+    const VkDescriptorPoolSize pool_sizes[] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
+    };
+
+    const VkDescriptorPoolCreateInfo pool_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 2,
-        .poolSizeCount = sizeof(descriptor_pool_sizes) / sizeof(descriptor_pool_sizes[0]),
-        .pPoolSizes = descriptor_pool_sizes,
+        .maxSets = 3,
+        .poolSizeCount = 2,
+        .pPoolSizes = pool_sizes,
     };
-    if (vkCreateDescriptorPool(context.device, &descriptor_pool, nullptr,
-                               &vk_descriptor_pool) != VK_SUCCESS) {
+
+    if (vkCreateDescriptorPool(
+            context.device,
+            &pool_info,
+            nullptr,
+            &vk_descriptor_pool
+        ) != VK_SUCCESS) {
         std::cerr << "Failed to create descriptor pool\n";
         shutdown();
         return false;
     }
-    for (int i=0; i<2; ++i) {
-        const VkDescriptorSetAllocateInfo descriptor_set = {
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = vk_descriptor_pool,
-            .descriptorSetCount = 1,
-            .pSetLayouts = &vk_descriptor_set_layout,
-        };
-        if (vkAllocateDescriptorSets(context.device, &descriptor_set, &vk_descriptor_set[i]) != VK_SUCCESS) {
-            std::cerr << "Failed to allocate descriptor set\n";
-            shutdown();
-            return false;
-        }
-        const VkDescriptorBufferInfo global_uniform_buffer_descriptor = {
-            .buffer = vk_uniform_buffer_global[i],
-            .offset = 0,
-            .range = sizeof(GlobalUniforms),
-        };
-        const VkWriteDescriptorSet descriptor_writes[] = {
-            {
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = vk_descriptor_set[i],
-                .dstBinding = 0,
-                .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                .pBufferInfo = &global_uniform_buffer_descriptor,
-            },
-        };
-        vkUpdateDescriptorSets(context.device, sizeof(descriptor_writes) / sizeof(descriptor_writes[0]),
-                                descriptor_writes, 0, nullptr);
-    }
-
-    const VkPipelineLayoutCreateInfo pipeline_layout = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1,
-        .pSetLayouts = &vk_descriptor_set_layout,
+    const VkDescriptorSetLayout allocation_layouts[] = {
+        scene_descriptor_layout,
+        model_descriptor_layout,
+        model_descriptor_layout
     };
-    if (vkCreatePipelineLayout(context.device, &pipeline_layout, nullptr,
-                               &vk_pipeline_layout) != VK_SUCCESS) {
-        std::cerr << "Failed to create pipeline layout\n";
+
+    VkDescriptorSet allocated_sets[3]{};
+
+    const VkDescriptorSetAllocateInfo allocation_info{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = vk_descriptor_pool,
+        .descriptorSetCount = 3,
+        .pSetLayouts = allocation_layouts,
+    };
+
+    if (vkAllocateDescriptorSets(
+            context.device,
+            &allocation_info,
+            allocated_sets
+        ) != VK_SUCCESS) {
+        std::cerr << "Failed to allocate descriptor sets\n";
         shutdown();
         return false;
     }
 
+    scene_descriptor_set = allocated_sets[0];
+
+    model_descriptor_sets[0] = allocated_sets[1];
+    model_descriptor_sets[1] = allocated_sets[2];
+
+    const VkDescriptorBufferInfo scene_buffer_infos[] = {
+        {
+            .buffer = scene_buffer.handle,
+            .offset = 0,
+            .range = sizeof(SceneUniforms),
+        },
+        {
+            .buffer = point_lights_buffer.handle,
+            .offset = 0,
+            .range = sizeof(PointLight),
+        },
+        {
+            .buffer = spot_lights_buffer.handle,
+            .offset = 0,
+            .range = sizeof(SpotLight),
+        },
+    };
+
+    const VkDescriptorType scene_descriptor_types[] = {
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    };
+
+    VkWriteDescriptorSet scene_writes[3]{};
+
+    for (uint32_t binding = 0; binding < 3; ++binding) {
+        scene_writes[binding] = VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = scene_descriptor_set,
+            .dstBinding = binding,
+            .descriptorCount = 1,
+            .descriptorType = scene_descriptor_types[binding],
+            .pBufferInfo = &scene_buffer_infos[binding],
+        };
+    }
+
+    vkUpdateDescriptorSets(
+        context.device,
+        3,
+        scene_writes,
+        0,
+        nullptr
+    );
+
+    for (int i = 0; i < 2; ++i) {
+        const VkDescriptorBufferInfo model_buffer_info{
+            .buffer = model_buffers[i].handle,
+            .offset = 0,
+            .range = sizeof(ModelUniforms),
+        };
+
+        const VkWriteDescriptorSet model_write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = model_descriptor_sets[i],
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = &model_buffer_info,
+        };
+
+        vkUpdateDescriptorSets(
+            context.device,
+            1,
+            &model_write,
+            0,
+            nullptr
+        );
+    }
+
+    const VkDescriptorSetLayout pipeline_set_layouts[] = {
+        scene_descriptor_layout,
+        model_descriptor_layout
+    };
+
+    const VkPipelineLayoutCreateInfo pipeline_layout{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 2,
+        .pSetLayouts = pipeline_set_layouts,
+    };
+
+    if (vkCreatePipelineLayout(
+            context.device,
+            &pipeline_layout,
+            nullptr,
+            &vk_pipeline_layout
+        ) != VK_SUCCESS) {
+        std::cerr << "Failed to create pipeline layout\n";
+        shutdown();
+        return false;
+    }
     VkShaderModule vk_vertex_shader = loadShaderModule(LAB_SHADER_DIR "/octahedron.vert.spv");
     VkShaderModule vk_fragment_shader = loadShaderModule(LAB_SHADER_DIR "/octahedron.frag.spv");
     if (!vk_vertex_shader || !vk_fragment_shader) {
@@ -485,15 +745,18 @@ void shutdown() {
     vkDestroyPipeline(context.device, vk_pipeline, nullptr);
     vkDestroyPipelineLayout(context.device, vk_pipeline_layout, nullptr);
     vkDestroyDescriptorPool(context.device, vk_descriptor_pool, nullptr);
-    vkDestroyDescriptorSetLayout(context.device, vk_descriptor_set_layout, nullptr);
+    vkDestroyDescriptorSetLayout(context.device, scene_descriptor_layout, nullptr);
+    vkDestroyDescriptorSetLayout(context.device, model_descriptor_layout, nullptr);
     if (vk_vertex_buffer_memory) vmaUnmapMemory(context.allocator, vk_vertex_buffer_allocation);
     if (vk_vertex_buffer) vmaDestroyBuffer(context.allocator, vk_vertex_buffer, vk_vertex_buffer_allocation);
     if (vk_index_buffer_memory) vmaUnmapMemory(context.allocator, vk_index_buffer_allocation);
     if (vk_index_buffer) vmaDestroyBuffer(context.allocator, vk_index_buffer, vk_index_buffer_allocation);
+    destroyBuffer(scene_buffer);
     for (int i=0; i<2; ++i) {
-        if (vk_uniform_buffer_global_memory[i]) vmaUnmapMemory(context.allocator, vk_uniform_buffer_global_allocation[i]);
-        if (vk_uniform_buffer_global[i]) vmaDestroyBuffer(context.allocator, vk_uniform_buffer_global[i], vk_uniform_buffer_global_allocation[i]);
+        destroyBuffer(model_buffers[i]);
     }
+    destroyBuffer(point_lights_buffer);
+    destroyBuffer(spot_lights_buffer);
 }
 
 void update(double time) {
@@ -619,57 +882,33 @@ void render(const graphics::internal::FrameData& fd) {
 
     const math::Matrix4 view_projection = projection * view;
 
+    SceneUniforms scene_data{};
+    std::memcpy(scene_data.view_projection, view_projection.elements,
+                sizeof(scene_data.view_projection));
+    for (int component = 0; component < 3; ++component) {
+        scene_data.camera_position[component] = camera_position[component];
+        scene_data.light_direction[component] = light_direction[component];
+        scene_data.light_color[component] = light_color[component] * light_intensity;
+        scene_data.ambient[component] = ambient_color[component] * ambient_intensity;
+    }
+    // Storage buffers are bound, but tasks 2 and 3 add their active lights.
+    scene_data.light_counts[0] = 0;
+    scene_data.light_counts[1] = 0;
+    std::memcpy(scene_buffer.memory, &scene_data, sizeof(scene_data));
+    vmaFlushAllocation(context.allocator, scene_buffer.allocation, 0, sizeof(scene_data));
+
     for (int i = 0; i < 2; ++i) {
-        GlobalUniforms data{};
-
+        ModelUniforms model_data{};
         const math::Matrix4 model = modelMatrix(i);
-
-        std::memcpy(
-            data.model,
-            model.elements,
-            sizeof(data.model)
-        );
-
-        std::memcpy(
-            data.view_projection,
-            view_projection.elements,
-            sizeof(data.view_projection)
-        );
-
+        std::memcpy(model_data.model, model.elements, sizeof(model_data.model));
         for (int component = 0; component < 3; ++component) {
-            data.camera_position[component] =
-                camera_position[component];
-
-            data.light_direction[component] =
-                light_direction[component];
-
-            data.light_color[component] =
-                light_color[component] * light_intensity;
-
-            data.ambient[component] =
-                ambient_color[component] * ambient_intensity;
-
-            data.albedo[component] =
-                objects[i].color[component];
-
-            data.specular_shininess[component] =
-                objects[i].specular[component];
+            model_data.albedo[component] = objects[i].color[component];
+            model_data.specular_shininess[component] = objects[i].specular[component];
         }
-
-        data.specular_shininess[3] = objects[i].shininess;
-
-        std::memcpy(
-            vk_uniform_buffer_global_memory[i],
-            &data,
-            sizeof(data)
-        );
-
-        vmaFlushAllocation(
-            context.allocator,
-            vk_uniform_buffer_global_allocation[i],
-            0,
-            sizeof(data)
-        );
+        model_data.specular_shininess[3] = objects[i].shininess;
+        std::memcpy(model_buffers[i].memory, &model_data, sizeof(model_data));
+        vmaFlushAllocation(context.allocator, model_buffers[i].allocation,
+                           0, sizeof(model_data));
     }
 
     vkResetCommandBuffer(fd.command_buffer, 0);
@@ -713,10 +952,12 @@ void render(const graphics::internal::FrameData& fd) {
     const VkDeviceSize vertex_buffer_offset = 0;
     vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vk_vertex_buffer, &vertex_buffer_offset);
     vkCmdBindIndexBuffer(fd.command_buffer, vk_index_buffer, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline);
+    vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout, 0, 1, &scene_descriptor_set, 0, nullptr);
     for (int i=0; i<2; ++i) {
         vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                vk_pipeline_layout, 0, 1, &vk_descriptor_set[i], 0, nullptr);
-        vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline);
+                                vk_pipeline_layout, 1, 1, &model_descriptor_sets[i], 0, nullptr);
         vkCmdDrawIndexed(fd.command_buffer, sizeof(indices) / sizeof(indices[0]), 1, 0, 0, 0);
     }
     vkCmdEndRenderPass(fd.command_buffer);

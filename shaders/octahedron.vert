@@ -6,25 +6,31 @@ layout(location = 1) in vec3 in_normal;
 layout(location = 0) out vec3 world_position;
 layout(location = 1) out vec3 world_normal;
 
-layout(std140, set = 0, binding = 0) uniform GlobalUniforms {
-    mat4 model;
+layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     mat4 view_projection;
 
     vec4 camera_position;
     vec4 light_direction;
     vec4 light_color;
     vec4 ambient;
+
+    uvec4 light_counts;
+} scene_uniforms;
+
+layout(std140, set = 1, binding = 0) uniform ModelUniforms {
+    mat4 model;
+
     vec4 albedo;
     vec4 specular_shininess;
-} u;
+} model_uniforms;
 
 void main() {
-    vec4 position = u.model * vec4(in_position, 1.0);
+    vec4 position = model_uniforms.model * vec4(in_position, 1.0);
 
     world_position = position.xyz;
 
-    mat3 normal_matrix = transpose(inverse(mat3(u.model)));
+    mat3 normal_matrix = transpose(inverse(mat3(model_uniforms.model)));
     world_normal = normal_matrix * in_normal;
 
-    gl_Position = u.view_projection * position;
+    gl_Position = scene_uniforms.view_projection * position;
 }
