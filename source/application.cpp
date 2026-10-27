@@ -24,7 +24,7 @@ namespace {
 
 struct Vertex {
     float position[3];
-    float color[3];
+    float normal[3];
 };
 
 constexpr float positions[6][3] = {
@@ -35,9 +35,16 @@ constexpr uint32_t indices[] = {
     3,4,0, 3,1,4, 3,5,1, 3,0,5
 };
 
-struct GlobalUniforms {
-    float matrix[4][4];
-    float color[4];
+struct alignas(16) GlobalUniforms {
+    float model[16];
+    float view_projection[16];
+
+    float camera_position[4];
+    float light_direction[4];
+    float light_color[4];
+    float ambient[4];
+    float albedo[4];
+    float specular_shininess[4];
 };
 
 VkBuffer vk_vertex_buffer{};
@@ -60,15 +67,25 @@ struct Object {
     float rotation[3];
     float scale[3];
     float color[3];
+    float specular[3] = {1.0f, 1.0f, 1.0f};
+    float shininess = 32.0f;
 };
 
 Object objects[2];
 bool playing = false;
 int projection_type = 0;
 int selected_object = 0;
-constexpr float field_of_view = 45;
-constexpr float ortho_half_height = 3;
-constexpr float camera_distance = 7;
+
+float field_of_view = 45.0f;
+constexpr float ortho_half_height = 3.0f;
+float camera_position[3] = {0.0f, 1.75f, 7.0f};
+float camera_rotation[3] = {-14.0f, 0.0f, 0.0f};
+float light_direction[3] = {-1.0f, -1.0f, -1.0f};
+float light_color[3] = {1.0f, 1.0f, 1.0f};
+float light_intensity = 1.0f;
+float ambient_color[3] = {1.0f, 1.0f, 1.0f};
+float ambient_intensity = 0.12f;
+
 float speed = 1;
 float radius = 0.65f;
 float amplitude = 0.4f;
@@ -146,19 +163,47 @@ math::Matrix4 modelMatrix(int index) {
            math::Matrix4::scale(object.scale[0], object.scale[1], object.scale[2]);
 }
 
+math::Matrix4 cameraViewMatrix() {
+    const float rx = math::radians(camera_rotation[0]);
+    const float ry = math::radians(camera_rotation[1]);
+    const float rz = math::radians(camera_rotation[2]);
+
+    return
+        math::Matrix4::rotationX(-rx) *
+        math::Matrix4::rotationY(-ry) *
+        math::Matrix4::rotationZ(-rz) *
+        math::Matrix4::translation(
+            -camera_position[0],
+            -camera_position[1],
+            -camera_position[2]
+        );
+}
+
 }
 
 bool initialize() {
     auto& context = graphics::internal::context;
     resetObjects();
-
     Vertex vertices[6]{};
-    for (size_t i=0; i<sizeof(vertices)/sizeof(vertices[0]); ++i)
-        for (int component=0; component<3; ++component) {
-            vertices[i].position[component] = positions[i][component];
-            vertices[i].color[component] = (positions[i][component]+1.0f)*0.5f;
+
+    for (int i = 0; i < 6; ++i) {
+        const math::Vec3 position{
+            positions[i][0],
+            positions[i][1],
+            positions[i][2]
+        };
+
+        const math::Vec3 normal = math::normalize(position); //
+
+        for (int component = 0; component < 3; ++component) {
+            vertices[i].position[component] =
+                positions[i][component];
         }
 
+        vertices[i].normal[0] = normal.x;
+        vertices[i].normal[1] = normal.y;
+        vertices[i].normal[2] = normal.z;
+    }
     const VkBufferCreateInfo vertex_buffer = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = sizeof(vertices),
@@ -353,7 +398,7 @@ bool initialize() {
             .location = 1,
             .binding = 0,
             .format = VK_FORMAT_R32G32B32_SFLOAT,
-            .offset = offsetof(Vertex, color),
+            .offset = offsetof(Vertex, normal),
         },
     };
     VkPipelineVertexInputStateCreateInfo input_state_info{
@@ -458,6 +503,63 @@ void update(double time) {
     ImGui_ImplVulkan_NewFrame();
 
     ImGui::Begin("Lab 1 - variant 2");
+    ImGui::SeparatorText("Camera");
+
+    ImGui::SliderFloat3(
+        "Camera position",
+        camera_position,
+        -15.0f,
+        15.0f
+    );
+
+    ImGui::SliderFloat3(
+        "Camera rotation",
+        camera_rotation,
+        -180.0f,
+        180.0f
+    );
+
+    ImGui::SliderFloat(
+        "Field of view",
+        &field_of_view,
+        20.0f,
+        100.0f
+    );
+
+    ImGui::SeparatorText("Directional light");
+
+    ImGui::SliderFloat3(
+        "Light direction",
+        light_direction,
+        -1.0f,
+        1.0f
+    );
+
+    ImGui::ColorEdit3(
+        "Light color",
+        light_color
+    );
+
+    ImGui::SliderFloat(
+        "Light intensity",
+        &light_intensity,
+        0.0f,
+        3.0f
+    );
+
+    ImGui::SeparatorText("Ambient");
+
+    ImGui::ColorEdit3(
+        "Ambient color",
+        ambient_color
+    );
+
+    ImGui::SliderFloat(
+        "Ambient intensity",
+        &ambient_intensity,
+        0.0f,
+        1.0f
+    );
     ImGui::SeparatorText("Projection");
     ImGui::RadioButton("Perspective", &projection_type, 0);
     ImGui::RadioButton("Orthographic", &projection_type, 1);
@@ -470,7 +572,18 @@ void update(double time) {
     ImGui::SliderFloat3("Position XYZ", object.position, -4, 4, "%.2f");
     ImGui::SliderFloat3("Rotation XYZ", object.rotation, -180, 180, "%.0f");
     ImGui::SliderFloat3("Scale XYZ", object.scale, 0.1f, 2.5f, "%.2f");
-    ImGui::ColorEdit3("Color", object.color);
+    ImGui::SeparatorText("Material");
+
+    ImGui::ColorEdit3("Albedo", object.color);
+
+    ImGui::ColorEdit3("Specular", object.specular);
+
+    ImGui::SliderFloat(
+        "Shininess",
+        &object.shininess,
+        1.0f,
+        128.0f
+    );
 
     ImGui::SeparatorText("Animation");
     if (ImGui::Button(playing ? "Pause" : "Play")) playing = !playing;
@@ -484,17 +597,79 @@ void update(double time) {
 void render(const graphics::internal::FrameData& fd) {
     auto& context = graphics::internal::context;
     if (!fd.command_buffer || !fd.framebuffer) return;
-    float aspect = float(context.swapchain_extent.width) / float(context.swapchain_extent.height);
-    math::Matrix4 view = math::Matrix4::lookAt({0, camera_distance*0.25f, camera_distance}, {0,0,0}, {0,1,0});
-    math::Matrix4 projection = projection_type == 0
-        ? math::Matrix4::perspective(math::radians(field_of_view), aspect, 0.1f, 100)
-        : math::Matrix4::orthographic(ortho_half_height, aspect, 0.1f, 100);
-    for (int i=0; i<2; ++i) {
-        math::Matrix4 matrix = projection * view * modelMatrix(i);
-        memcpy(vk_uniform_buffer_global_memory[i]->matrix, matrix.elements, sizeof(matrix));
-        memcpy(vk_uniform_buffer_global_memory[i]->color, objects[i].color, sizeof(objects[i].color));
-        vk_uniform_buffer_global_memory[i]->color[3] = 1;
-        vmaFlushAllocation(context.allocator, vk_uniform_buffer_global_allocation[i], 0, sizeof(GlobalUniforms));
+    const float aspect =
+        float(context.swapchain_extent.width) /
+        float(context.swapchain_extent.height);
+
+    const math::Matrix4 view = cameraViewMatrix();
+
+    const math::Matrix4 projection = projection_type == 0
+        ? math::Matrix4::perspective(
+            math::radians(field_of_view),
+            aspect,
+            0.1f,
+            100.0f
+        )
+        : math::Matrix4::orthographic(
+            ortho_half_height,
+            aspect,
+            0.1f,
+            100.0f
+        );
+
+    const math::Matrix4 view_projection = projection * view;
+
+    for (int i = 0; i < 2; ++i) {
+        GlobalUniforms data{};
+
+        const math::Matrix4 model = modelMatrix(i);
+
+        std::memcpy(
+            data.model,
+            model.elements,
+            sizeof(data.model)
+        );
+
+        std::memcpy(
+            data.view_projection,
+            view_projection.elements,
+            sizeof(data.view_projection)
+        );
+
+        for (int component = 0; component < 3; ++component) {
+            data.camera_position[component] =
+                camera_position[component];
+
+            data.light_direction[component] =
+                light_direction[component];
+
+            data.light_color[component] =
+                light_color[component] * light_intensity;
+
+            data.ambient[component] =
+                ambient_color[component] * ambient_intensity;
+
+            data.albedo[component] =
+                objects[i].color[component];
+
+            data.specular_shininess[component] =
+                objects[i].specular[component];
+        }
+
+        data.specular_shininess[3] = objects[i].shininess;
+
+        std::memcpy(
+            vk_uniform_buffer_global_memory[i],
+            &data,
+            sizeof(data)
+        );
+
+        vmaFlushAllocation(
+            context.allocator,
+            vk_uniform_buffer_global_allocation[i],
+            0,
+            sizeof(data)
+        );
     }
 
     vkResetCommandBuffer(fd.command_buffer, 0);
