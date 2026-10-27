@@ -50,28 +50,24 @@ vec3 safeNormalize(vec3 value) {
     );
 }
 
-void main() {
-    vec3 N = safeNormalize(world_normal);
+vec3 blinnPhong(
+    vec3 N,
+    vec3 L,
+    vec3 V,
+    vec3 light_energy
+) {
+    float diffuse_factor = max(dot(N, L), 0.0);
 
-    // Меняем направление лучей на направление к свету.
-    vec3 L = safeNormalize(-scene_uniforms.light_direction.xyz);
-
-    vec3 V = safeNormalize(
-        scene_uniforms.camera_position.xyz - world_position
-    );
+    if (diffuse_factor <= 0.0) {
+        return vec3(0.0);
+    }
 
     vec3 H = safeNormalize(L + V);
 
-    float diffuse_factor = max(dot(N, L), 0.0);
-
-    float specular_factor = 0.0;
-
-    if (diffuse_factor > 0.0) {
-        specular_factor = pow(
-            max(dot(N, H), 0.0),
-            model_uniforms.specular_shininess.w
-        );
-    }
+    float specular_factor = pow(
+        max(dot(N, H), 0.0),
+        model_uniforms.specular_shininess.w
+    );
 
     vec3 diffuse =
         model_uniforms.albedo.rgb * diffuse_factor;
@@ -79,13 +75,57 @@ void main() {
     vec3 specular =
         model_uniforms.specular_shininess.rgb * specular_factor;
 
-    vec3 direct_light =
+    return
         (diffuse + specular) *
         diffuse_factor *
-        scene_uniforms.light_color.rgb;
+        light_energy;
+}
+
+void main() {
+    vec3 N = safeNormalize(world_normal);
+
+    vec3 V = safeNormalize(
+        scene_uniforms.camera_position.xyz - world_position
+    );
+
+    vec3 directional_L =
+        safeNormalize(-scene_uniforms.light_direction.xyz);
+
+    vec3 direct_light = blinnPhong(
+        N,
+        directional_L,
+        V,
+        scene_uniforms.light_color.rgb
+    );
+
+    for (uint i = 0; i < scene_uniforms.light_counts.x; ++i) {
+        vec3 to_light =
+            point_lights[i].position.xyz - world_position;
+
+        float distance_squared =
+            dot(to_light, to_light);
+
+        vec3 L = safeNormalize(to_light);
+
+        float attenuation =
+            1.0 / max(distance_squared, 0.000001);
+
+        vec3 light_energy =
+            point_lights[i].color.rgb *
+            point_lights[i].color.w *
+            attenuation;
+
+        direct_light += blinnPhong(
+            N,
+            L,
+            V,
+            light_energy
+        );
+    }
 
     vec3 ambient_light =
-        model_uniforms.albedo.rgb * scene_uniforms.ambient.rgb;
+        model_uniforms.albedo.rgb *
+        scene_uniforms.ambient.rgb;
 
     out_color = vec4(
         ambient_light + direct_light,

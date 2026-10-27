@@ -91,6 +91,10 @@ Buffer model_buffers[2];
 Buffer point_lights_buffer;
 Buffer spot_lights_buffer;
 
+std::vector<PointLight> point_lights;
+
+size_t point_lights_capacity = 1;
+
 VkDescriptorSet scene_descriptor_set{};
 VkDescriptorSet model_descriptor_sets[2]{};
 
@@ -252,6 +256,74 @@ void destroyBuffer(Buffer& buffer) {
         vmaDestroyBuffer(context.allocator, buffer.handle, buffer.allocation);
     }
     buffer = {};
+}
+
+bool uploadPointLights() {
+    auto& context = graphics::internal::context;
+
+    if (point_lights.empty()) {
+        return true;
+    }
+
+    const VkDeviceSize bytes =
+        VkDeviceSize(point_lights.size()) * sizeof(PointLight);
+
+    if (point_lights.size() > point_lights_capacity) {
+        Buffer new_buffer{};
+
+        if (!createBuffer(
+                new_buffer,
+                bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            )) {
+            destroyBuffer(new_buffer);
+            std::cerr << "Failed to grow point light buffer\n";
+            return false;
+        }
+
+        destroyBuffer(point_lights_buffer);
+
+        point_lights_buffer = new_buffer;
+        point_lights_capacity = point_lights.size();
+
+        const VkDescriptorBufferInfo buffer_info{
+            .buffer = point_lights_buffer.handle,
+            .offset = 0,
+            .range = bytes,
+        };
+
+        const VkWriteDescriptorSet write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = scene_descriptor_set,
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &buffer_info,
+        };
+
+        vkUpdateDescriptorSets(
+            context.device,
+            1,
+            &write,
+            0,
+            nullptr
+        );
+    }
+
+    std::memcpy(
+        point_lights_buffer.memory,
+        point_lights.data(),
+        static_cast<size_t>(bytes)
+    );
+
+    vmaFlushAllocation(
+        context.allocator,
+        point_lights_buffer.allocation,
+        0,
+        bytes
+    );
+
+    return true;
 }
 
 math::Matrix4 cameraViewMatrix() {
@@ -823,6 +895,55 @@ void update(double time) {
         0.0f,
         1.0f
     );
+
+    ImGui::SeparatorText("Point lights");
+
+    if (ImGui::Button("Add point light")) {
+        PointLight light{
+            {0.0f, 2.0f, 3.0f, 1.0f},
+            {1.0f, 1.0f, 1.0f, 1.0f}
+        };
+
+        point_lights.push_back(light);
+    }
+
+    for (int i = 0; i < static_cast<int>(point_lights.size()); ) {
+        ImGui::PushID(i);
+
+        ImGui::Text("Point light %d", i + 1);
+
+        PointLight& light = point_lights[i];
+
+        ImGui::SliderFloat3(
+            "Position",
+            light.position,
+            -10.0f,
+            10.0f
+        );
+
+        ImGui::ColorEdit3(
+            "Color",
+            light.color
+        );
+
+        ImGui::SliderFloat(
+            "Intensity",
+            &light.color[3],
+            0.0f,
+            20.0f
+        );
+
+        const bool remove = ImGui::Button("Remove");
+
+        ImGui::Separator();
+        ImGui::PopID();
+
+        if (remove) {
+            point_lights.erase(point_lights.begin() + i);
+        } else {
+            ++i;
+        }
+    }
     ImGui::SeparatorText("Projection");
     ImGui::RadioButton("Perspective", &projection_type, 0);
     ImGui::RadioButton("Orthographic", &projection_type, 1);
@@ -882,6 +1003,8 @@ void render(const graphics::internal::FrameData& fd) {
 
     const math::Matrix4 view_projection = projection * view;
 
+    const bool point_lights_ready = uploadPointLights();
+
     SceneUniforms scene_data{};
     std::memcpy(scene_data.view_projection, view_projection.elements,
                 sizeof(scene_data.view_projection));
@@ -892,7 +1015,10 @@ void render(const graphics::internal::FrameData& fd) {
         scene_data.ambient[component] = ambient_color[component] * ambient_intensity;
     }
     // Storage buffers are bound, but tasks 2 and 3 add their active lights.
-    scene_data.light_counts[0] = 0;
+    scene_data.light_counts[0] = point_lights_ready
+        ? static_cast<uint32_t>(point_lights.size())
+        : 0;
+
     scene_data.light_counts[1] = 0;
     std::memcpy(scene_buffer.memory, &scene_data, sizeof(scene_data));
     vmaFlushAllocation(context.allocator, scene_buffer.allocation, 0, sizeof(scene_data));
