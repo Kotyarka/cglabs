@@ -2,9 +2,11 @@
 
 layout(location = 0) in vec3 in_position;
 layout(location = 1) in vec3 in_normal;
+layout(location = 2) in vec2 in_uv;
 
 layout(location = 0) out vec3 world_position;
 layout(location = 1) out vec3 world_normal;
+layout(location = 2) out vec2 fragment_uv;
 
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     mat4 view_projection;
@@ -26,7 +28,7 @@ layout(std140, set = 1, binding = 0) uniform ModelUniforms {
 
 void main() {
     vec4 position = model_uniforms.model * vec4(in_position, 1.0);
-
+    fragment_uv = in_uv;
     world_position = position.xyz;
 
     mat3 normal_matrix = transpose(inverse(mat3(model_uniforms.model)));

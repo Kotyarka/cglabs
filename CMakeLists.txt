@@ -22,7 +22,28 @@ else()
 	message(FATAL_ERROR "${CMAKE_SYSTEM_NAME} is not supported")
 endif()
 
+add_custom_target(runtime_shaders ALL
+	COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
+	COMMAND ${CMAKE_COMMAND} -E copy_if_different
+		"${CMAKE_SOURCE_DIR}/shaders/octahedron.vert.spv"
+		"${CMAKE_SOURCE_DIR}/shaders/octahedron.frag.spv"
+		"$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
+	COMMENT "Copying shaders next to the executable"
+)
+add_dependencies(${PROJECT_NAME} runtime_shaders)
+
+add_custom_target(runtime_textures ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/textures"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/textures/albedo.png"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/textures/albedo.png"
+    COMMENT "Copying albedo texture next to the executable"
+)
+add_dependencies(${PROJECT_NAME} runtime_textures)
+
 set_target_properties(${PROJECT_NAME} PROPERTIES CXX_STANDARD_REQUIRED TRUE CXX_STANDARD 20)
+
+target_compile_definitions(${PROJECT_NAME} PRIVATE LAB_SHADER_DIR="shaders")
 
 FetchContent_Declare(
 	glfw
@@ -115,7 +136,10 @@ if(GLSLC_FOUND)
 
 	# compile_shader(example.vert)
 	# compile_shader(example.frag)
+	compile_shader(octahedron.vert)
+	compile_shader(octahedron.frag)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)
+	add_dependencies(runtime_shaders shaders)
 endif()

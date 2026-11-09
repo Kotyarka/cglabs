@@ -2,6 +2,7 @@
 
 layout(location = 0) in vec3 world_position;
 layout(location = 1) in vec3 world_normal;
+layout(location = 2) in vec2 fragment_uv;
 
 layout(location = 0) out vec4 out_color;
 
@@ -12,7 +13,6 @@ layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     vec4 light_direction;
     vec4 light_color;
     vec4 ambient;
-
     uvec4 light_counts;
 } scene_uniforms;
 
@@ -22,6 +22,8 @@ layout(std140, set = 1, binding = 0) uniform ModelUniforms {
     vec4 albedo;
     vec4 specular_shininess;
 } model_uniforms;
+
+layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
 
 struct PointLight {
     vec4 position;
@@ -55,7 +57,8 @@ vec3 blinnPhong(
     vec3 N,
     vec3 L,
     vec3 V,
-    vec3 light_energy
+    vec3 light_energy,
+    vec3 albedo
 ) {
     float diffuse_factor = max(dot(N, L), 0.0);
 
@@ -71,7 +74,7 @@ vec3 blinnPhong(
     );
 
     vec3 diffuse =
-        model_uniforms.albedo.rgb * diffuse_factor;
+        albedo * diffuse_factor;
 
     vec3 specular =
         model_uniforms.specular_shininess.rgb * specular_factor;
@@ -83,6 +86,7 @@ vec3 blinnPhong(
 }
 
 void main() {
+    vec3 albedo = texture(albedo_texture, fragment_uv).rgb;
     vec3 N = safeNormalize(world_normal);
 
     vec3 V = safeNormalize(
@@ -96,7 +100,8 @@ void main() {
         N,
         directional_L,
         V,
-        scene_uniforms.light_color.rgb
+        scene_uniforms.light_color.rgb,
+        albedo
     );
 
     for (uint i = 0; i < scene_uniforms.light_counts.x; ++i) {
@@ -120,7 +125,8 @@ void main() {
             N,
             L,
             V,
-            light_energy
+            light_energy,
+            albedo
         );
     }
 
@@ -131,8 +137,6 @@ void main() {
         float distance_squared = dot(to_light, to_light);
         vec3 L = safeNormalize(to_light);
         vec3 axis = safeNormalize(light.direction.xyz);
-
-        // Both axis and -L point away from the source. theta is a cosine.
         float theta = dot(axis, -L);
         float inner_cos = cos(radians(light.angles.x));
         float outer_cos = cos(radians(light.angles.y));
@@ -144,7 +148,6 @@ void main() {
                 0.0, 1.0
             );
         } else {
-            // Equal angles give a hard edge without division by zero.
             cone_factor = theta >= outer_cos ? 1.0 : 0.0;
         }
 
@@ -152,11 +155,11 @@ void main() {
         vec3 light_energy = light.color.rgb * light.color.w *
                             attenuation * cone_factor;
 
-        direct_light += blinnPhong(N, L, V, light_energy);
+        direct_light += blinnPhong(N, L, V, light_energy, albedo);
     }
 
     vec3 ambient_light =
-        model_uniforms.albedo.rgb *
+        albedo *
         scene_uniforms.ambient.rgb;
 
     out_color = vec4(
