@@ -58,6 +58,14 @@ struct alignas(16) ModelUniforms {
     float specular_shininess[4];
 };
 
+struct SamplingPushConstants {
+    float time;
+    uint32_t enabled;
+};
+
+static_assert(sizeof(SamplingPushConstants) == 8);
+static_assert(offsetof(SamplingPushConstants, enabled) == 4);
+
 struct alignas(16) PointLight {
     float position[4];
     float color[4];
@@ -144,6 +152,8 @@ float amplitude = 0.4f;
 float spin_speed = 45;
 double animation_time = 0;
 double last_time = -1;
+bool waves_enabled = true;
+float waves_time = 0.0f;
 
 void resetObjects() {
     objects[0] = {{-1.1f,0,0}, {30,45,0}, {1,1,1}, {1,1,1}};
@@ -1126,10 +1136,18 @@ bool initialize() {
         model_descriptor_layout
     };
 
+    const VkPushConstantRange sampling_push_range{
+        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        .offset = 0,
+        .size = sizeof(SamplingPushConstants),
+    };
+
     const VkPipelineLayoutCreateInfo pipeline_layout{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 2,
         .pSetLayouts = pipeline_set_layouts,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &sampling_push_range,
     };
 
     if (vkCreatePipelineLayout(
@@ -1293,6 +1311,7 @@ void shutdown() {
 }
 
 void update(double time) {
+    waves_time = static_cast<float>(time);
     double delta = last_time < 0 ? 0 : time-last_time;
     last_time = time;
     if (playing) animation_time += delta * speed;
@@ -1501,6 +1520,9 @@ void update(double time) {
     ImGui::SliderFloat3("Rotation XYZ", object.rotation, -180, 180, "%.0f");
     ImGui::SliderFloat3("Scale XYZ", object.scale, 0.1f, 2.5f, "%.2f");
     ImGui::SeparatorText("Material");
+    if (selected_object == 0) {
+        ImGui::Checkbox("Waves", &waves_enabled);
+    }
     if (ImGui::BeginCombo("Texture", textures[object.texture_index].name.c_str())) {
         for (int i = 0; i < static_cast<int>(textures.size()); ++i) {
             const bool selected = object.texture_index == i;
@@ -1656,6 +1678,13 @@ void render(const graphics::internal::FrameData& fd) {
         vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 vk_pipeline_layout, 1, 1, &descriptor_set,
                                 1, &dynamic_offset);
+        const SamplingPushConstants sampling{
+            .time = waves_time,
+            .enabled = (waves_enabled && i == 0) ? 1u : 0u,
+        };
+        vkCmdPushConstants(fd.command_buffer, vk_pipeline_layout,
+                           VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(sampling), &sampling);
         vkCmdDrawIndexed(fd.command_buffer, sizeof(indices) / sizeof(indices[0]), 1, 0, 0, 0);
     }
     vkCmdEndRenderPass(fd.command_buffer);

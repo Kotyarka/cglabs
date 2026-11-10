@@ -25,6 +25,11 @@ layout(std140, set = 1, binding = 0) uniform ModelUniforms {
 
 layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
 
+layout(push_constant) uniform SamplingPushConstants {
+    float time;
+    uint enabled;
+} sampling;
+
 struct PointLight {
     vec4 position;
     vec4 color;
@@ -85,8 +90,33 @@ vec3 blinnPhong(
         light_energy;
 }
 
+vec3 sampleAlbedo() {
+    if (sampling.enabled == 0u) {
+        return texture(albedo_texture, fragment_uv).rgb;
+    }
+
+    float t = sampling.time;
+    vec2 uv1 = fragment_uv + vec2(
+        0.04 * sin(fragment_uv.y * 12.0 + t),
+        0.03 * sin(fragment_uv.x * 12.0 + t * 0.8)
+    );
+    vec2 uv2 = fragment_uv * 1.5 + vec2(
+        0.03 * sin(fragment_uv.y * 9.0 - t * 0.7) - t * 0.025,
+        0.03 * sin(fragment_uv.x * 9.0 - t) + t * 0.015
+    );
+
+    vec3 first = texture(albedo_texture, uv1).rgb;
+    vec3 second = texture(albedo_texture, uv2).rgb;
+    vec3 blended = mix(first, second, 0.5);
+
+    vec3 tint = vec3(0.85) + 0.15 * sin(
+        vec3(t * 0.7) + vec3(0.0, 2.1, 4.2)
+    );
+    return blended * tint;
+}
+
 void main() {
-    vec3 albedo = texture(albedo_texture, fragment_uv).rgb;
+    vec3 albedo = sampleAlbedo();
     vec3 N = safeNormalize(world_normal);
 
     vec3 V = safeNormalize(
