@@ -34,10 +34,10 @@ add_dependencies(${PROJECT_NAME} runtime_shaders)
 
 add_custom_target(runtime_textures ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/textures"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/textures/albedo.png"
-        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/textures/albedo.png"
-    COMMENT "Copying albedo texture next to the executable"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_SOURCE_DIR}/textures"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/textures"
+    COMMENT "Copying textures next to the executable"
 )
 add_dependencies(${PROJECT_NAME} runtime_textures)
 

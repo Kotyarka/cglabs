@@ -4,7 +4,9 @@
 #include <imgui.h>
 #include <backends/imgui_impl_vulkan.h>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
@@ -84,10 +86,16 @@ VkDeviceSize model_stride = 0;
 Buffer point_lights_buffer;
 Buffer spot_lights_buffer;
 
-VkImage albedo_image{};
-VmaAllocation albedo_allocation{};
-VkImageView albedo_view{};
-VkSampler albedo_sampler{};
+struct Texture {
+    std::string name;
+    VkImage image{};
+    VmaAllocation allocation{};
+    VkImageView view{};
+    VkSampler sampler{};
+    VkDescriptorSet descriptor_set{};
+};
+
+std::vector<Texture> textures;
 
 std::vector<PointLight> point_lights;
 
@@ -98,7 +106,6 @@ std::vector<SpotLight> spot_lights;
 size_t spot_lights_capacity = 1;
 
 VkDescriptorSet scene_descriptor_set{};
-VkDescriptorSet model_descriptor_set{};
 
 VkDescriptorSetLayout scene_descriptor_layout{};
 VkDescriptorSetLayout model_descriptor_layout{};
@@ -113,6 +120,7 @@ struct Object {
     float color[3];
     float specular[3] = {1.0f, 1.0f, 1.0f};
     float shininess = 32.0f;
+    int texture_index = 0;
 };
 
 Object objects[2];
@@ -424,14 +432,13 @@ bool createGpuBuffer(
     return success;
 }
 
-bool createAlbedoTexture() {
+bool createAlbedoTexture(Texture& texture, const std::filesystem::path& texture_path) {
     auto& context = graphics::internal::context;
 
     std::vector<unsigned char> pixels;
     unsigned width = 0;
     unsigned height = 0;
 
-    const auto texture_path = resourcePath("textures/albedo.png");
     if (texture_path.empty()) return false;
     const unsigned error = lodepng::decode(
         pixels,
@@ -473,8 +480,8 @@ bool createAlbedoTexture() {
             context.allocator,
             &image_info,
             &allocation_info,
-            &albedo_image,
-            &albedo_allocation,
+            &texture.image,
+            &texture.allocation,
             nullptr
         ) != VK_SUCCESS) {
         return false;
@@ -484,7 +491,7 @@ bool createAlbedoTexture() {
         VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
     };
 
-    view_info.image = albedo_image;
+    view_info.image = texture.image;
     view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
     view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
     view_info.subresourceRange.aspectMask =
@@ -496,7 +503,7 @@ bool createAlbedoTexture() {
             context.device,
             &view_info,
             nullptr,
-            &albedo_view
+            &texture.view
         ) != VK_SUCCESS) {
         return false;
     }
@@ -518,7 +525,7 @@ bool createAlbedoTexture() {
             context.device,
             &sampler_info,
             nullptr,
-            &albedo_sampler
+            &texture.sampler
         ) != VK_SUCCESS) {
         return false;
     }
@@ -558,7 +565,7 @@ bool createAlbedoTexture() {
         barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = albedo_image;
+        barrier.image = texture.image;
         barrier.subresourceRange.aspectMask =
             VK_IMAGE_ASPECT_COLOR_BIT;
         barrier.subresourceRange.levelCount = 1;
@@ -584,7 +591,7 @@ bool createAlbedoTexture() {
         vkCmdCopyBufferToImage(
             command,
             staging.handle,
-            albedo_image,
+            texture.image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &copy
         );
@@ -610,6 +617,35 @@ bool createAlbedoTexture() {
     return success;
 }
 
+
+bool loadTextures() {
+    const auto directory = resourcePath("textures");
+    std::error_code error;
+    std::vector<std::filesystem::path> paths;
+    std::filesystem::directory_iterator iterator(directory, error);
+    const std::filesystem::directory_iterator end;
+    for (; !error && iterator != end; iterator.increment(error)) {
+        if (!iterator->is_regular_file(error)) continue;
+        auto extension = iterator->path().extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (extension == ".png") paths.push_back(iterator->path());
+    }
+    if (error || paths.empty()) {
+        std::cerr << "No readable PNG textures in: " << directory << '\n';
+        return false;
+    }
+    std::sort(paths.begin(), paths.end());
+    textures.resize(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        textures[i].name = paths[i].filename().string();
+        if (!createAlbedoTexture(textures[i], paths[i])) {
+            std::cerr << "Failed to load texture: " << paths[i] << '\n';
+            return false;
+        }
+    }
+    return true;
+}
 
 bool uploadPointLights() {
     auto& context = graphics::internal::context;
@@ -870,8 +906,8 @@ bool initialize() {
         sizeof(SpotLight)
     );
 
-    if (!createAlbedoTexture()) {
-        std::cerr << "Failed to create albedo texture\n";
+    if (!loadTextures()) {
+        std::cerr << "Failed to load textures\n";
         shutdown();
         return false;
     }
@@ -952,16 +988,17 @@ bool initialize() {
         return false;
     }
 
+    const uint32_t texture_count = static_cast<uint32_t>(textures.size());
     const VkDescriptorPoolSize pool_sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, texture_count},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_count},
     };
 
     const VkDescriptorPoolCreateInfo pool_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 2,
+        .maxSets = texture_count + 1,
         .poolSizeCount = 4,
         .pPoolSizes = pool_sizes,
     };
@@ -976,24 +1013,22 @@ bool initialize() {
         shutdown();
         return false;
     }
-    const VkDescriptorSetLayout allocation_layouts[] = {
-        scene_descriptor_layout,
-        model_descriptor_layout
-    };
-
-    VkDescriptorSet allocated_sets[2]{};
+    std::vector<VkDescriptorSetLayout> allocation_layouts(
+        texture_count + 1, model_descriptor_layout);
+    allocation_layouts[0] = scene_descriptor_layout;
+    std::vector<VkDescriptorSet> allocated_sets(texture_count + 1);
 
     const VkDescriptorSetAllocateInfo allocation_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = vk_descriptor_pool,
-        .descriptorSetCount = 2,
-        .pSetLayouts = allocation_layouts,
+        .descriptorSetCount = texture_count + 1,
+        .pSetLayouts = allocation_layouts.data(),
     };
 
     if (vkAllocateDescriptorSets(
             context.device,
             &allocation_info,
-            allocated_sets
+            allocated_sets.data()
         ) != VK_SUCCESS) {
         std::cerr << "Failed to allocate descriptor sets\n";
         shutdown();
@@ -1002,7 +1037,9 @@ bool initialize() {
 
     scene_descriptor_set = allocated_sets[0];
 
-    model_descriptor_set = allocated_sets[1];
+    for (size_t i = 0; i < textures.size(); ++i) {
+        textures[i].descriptor_set = allocated_sets[i + 1];
+    }
 
     const VkDescriptorBufferInfo scene_buffer_infos[] = {
         {
@@ -1055,32 +1092,34 @@ bool initialize() {
         .range = sizeof(ModelUniforms),
     };
 
-    const VkDescriptorImageInfo image_info{
-        .sampler = albedo_sampler,
-        .imageView = albedo_view,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
+    for (const Texture& texture : textures) {
+        const VkDescriptorImageInfo image_info{
+            .sampler = texture.sampler,
+            .imageView = texture.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
 
-    const VkWriteDescriptorSet model_writes[] = {
-        {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = model_descriptor_set,
-            .dstBinding = 0,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-            .pBufferInfo = &model_buffer_info,
-        },
-        {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = model_descriptor_set,
-            .dstBinding = 1,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &image_info,
-        },
-    };
+        const VkWriteDescriptorSet model_writes[] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = texture.descriptor_set,
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                .pBufferInfo = &model_buffer_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = texture.descriptor_set,
+                .dstBinding = 1,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &image_info,
+            },
+        };
 
-    vkUpdateDescriptorSets(context.device, 2, model_writes, 0, nullptr);
+        vkUpdateDescriptorSets(context.device, 2, model_writes, 0, nullptr);
+    }
 
     const VkDescriptorSetLayout pipeline_set_layouts[] = {
         scene_descriptor_layout,
@@ -1241,11 +1280,14 @@ void shutdown() {
     destroyBuffer(index_buffer);
     destroyBuffer(scene_buffer);
     destroyBuffer(model_buffer);
-    vkDestroySampler(context.device, albedo_sampler, nullptr);
-    vkDestroyImageView(context.device, albedo_view, nullptr);
-    if (albedo_image) {
-        vmaDestroyImage(context.allocator, albedo_image, albedo_allocation);
+    for (const Texture& texture : textures) {
+        vkDestroySampler(context.device, texture.sampler, nullptr);
+        vkDestroyImageView(context.device, texture.view, nullptr);
+        if (texture.image) {
+            vmaDestroyImage(context.allocator, texture.image, texture.allocation);
+        }
     }
+    textures.clear();
     destroyBuffer(point_lights_buffer);
     destroyBuffer(spot_lights_buffer);
 }
@@ -1459,6 +1501,16 @@ void update(double time) {
     ImGui::SliderFloat3("Rotation XYZ", object.rotation, -180, 180, "%.0f");
     ImGui::SliderFloat3("Scale XYZ", object.scale, 0.1f, 2.5f, "%.2f");
     ImGui::SeparatorText("Material");
+    if (ImGui::BeginCombo("Texture", textures[object.texture_index].name.c_str())) {
+        for (int i = 0; i < static_cast<int>(textures.size()); ++i) {
+            const bool selected = object.texture_index == i;
+            if (ImGui::Selectable(textures[i].name.c_str(), selected)) {
+                object.texture_index = i;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
 
     ImGui::ColorEdit3("Specular", object.specular);
 
@@ -1599,8 +1651,10 @@ void render(const graphics::internal::FrameData& fd) {
                             vk_pipeline_layout, 0, 1, &scene_descriptor_set, 0, nullptr);
     for (int i=0; i<2; ++i) {
         const uint32_t dynamic_offset = static_cast<uint32_t>(model_stride * i);
+        const VkDescriptorSet descriptor_set =
+            textures[objects[i].texture_index].descriptor_set;
         vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                vk_pipeline_layout, 1, 1, &model_descriptor_set,
+                                vk_pipeline_layout, 1, 1, &descriptor_set,
                                 1, &dynamic_offset);
         vkCmdDrawIndexed(fd.command_buffer, sizeof(indices) / sizeof(indices[0]), 1, 0, 0, 0);
     }
