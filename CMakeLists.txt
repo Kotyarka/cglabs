@@ -27,6 +27,7 @@ add_custom_target(runtime_shaders ALL
 	COMMAND ${CMAKE_COMMAND} -E copy_if_different
 		"${CMAKE_SOURCE_DIR}/shaders/octahedron.vert.spv"
 		"${CMAKE_SOURCE_DIR}/shaders/octahedron.frag.spv"
+		"${CMAKE_SOURCE_DIR}/shaders/shadow.vert.spv" # ЛР4: копируем бинарник теневого vertex shader рядом с основными SPIR-V в каталог shaders около exe.
 		"$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
 	COMMENT "Copying shaders next to the executable"
 )
@@ -138,6 +139,7 @@ if(GLSLC_FOUND)
 	# compile_shader(example.frag)
 	compile_shader(octahedron.vert)
 	compile_shader(octahedron.frag)
+	compile_shader(shadow.vert) # ЛР4: добавляем новый shadow.vert в существующий механизм компиляции, чтобы сборка создавала shadow.vert.spv.
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)

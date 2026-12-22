@@ -3,11 +3,13 @@
 layout(location = 0) in vec3 world_position;
 layout(location = 1) in vec3 world_normal;
 layout(location = 2) in vec2 fragment_uv;
+layout(location = 3) in vec4 shadow_position; // ЛР4: принимаем интерполированную clip-позицию света из location 3 вершинного шейдера для определения тени.
 
 layout(location = 0) out vec4 out_color;
 
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     mat4 view_projection;
+    mat4 shadow_projection; // ЛР4: сохраняем совпадение std140-блока с CPU и vertex shader; сама матрица применяется в вершинной стадии.
 
     vec4 camera_position;
     vec4 light_direction;
@@ -24,6 +26,7 @@ layout(std140, set = 1, binding = 0) uniform ModelUniforms {
 } model_uniforms;
 
 layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
+layout(set = 0, binding = 3) uniform sampler2DShadow shadow_texture; // ЛР4: set 0, binding 3 ссылается на depth map и сравнивающий sampler; texture() возвращает видимость по LESS.
 
 layout(push_constant) uniform SamplingPushConstants {
     float time;
@@ -91,6 +94,10 @@ vec3 blinnPhong(
 }
 
 vec3 sampleAlbedo() {
+    // The decorative tree uses a solid material instead of an image. // ЛР4: декоративная ёлка использует постоянное альбедо материала вместо PNG; следующий режим отделяет её от волн и обычной текстуры.
+    if (sampling.enabled == 2u) { // ЛР4: значение enabled = 2 теперь обозначает сплошной материал, который CPU задаёт кроне и стволу.
+        return model_uniforms.albedo.rgb; // ЛР4: берём RGB из ModelUniforms текущей модели: зелёный для кроны и коричневый для ствола.
+    } // ЛР4: завершаем ранний возврат сплошного цвета; остальные объекты используют прежние текстурные ветви.
     if (sampling.enabled == 0u) {
         return texture(albedo_texture, fragment_uv).rgb;
     }
@@ -115,6 +122,16 @@ vec3 sampleAlbedo() {
     return blended * tint;
 }
 
+float sunVisibility() { // ЛР4: вычисляем видимость только направленного источника по карте, записанной в первом проходе кадра.
+    vec3 projected = shadow_position.xyz / shadow_position.w; // ЛР4: выполняем перспективное деление clip-позиции света, получая NDC; у используемой ортографической проекции w равен 1.
+    vec2 uv = projected.xy * 0.5 + 0.5; // ЛР4: переводим XY из диапазона NDC [−1, 1] в UV карты [0, 1]; глубина Vulkan уже находится в [0, 1].
+    if (projected.z <= 0.0 || projected.z >= 1.0 || // ЛР4: проверяем выход глубины за рабочий интервал карты; такие фрагменты не должны получать ложные тени.
+        any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { // ЛР4: также проверяем выход любой UV-компоненты за карту, чтобы не переносить тени за охваченную светом область.
+        return 1.0; // ЛР4: вне области карты возвращаем полную видимость солнца; отсутствие данных трактуется как отсутствие тени.
+    } // ЛР4: завершаем обработку фрагментов за пределами объёма света; далее координаты пригодны для сравнения.
+    return texture(shadow_texture, vec3(uv, projected.z)); // ЛР4: передаём UV и reference depth в sampler2DShadow; LESS сравнивает глубину с картой, LINEAR может дать промежуточную видимость.
+} // ЛР4: завершаем вычисление видимости; результат затем масштабирует только солнечное прямое освещение.
+
 void main() {
     vec3 albedo = sampleAlbedo();
     vec3 N = safeNormalize(world_normal);
@@ -132,7 +149,7 @@ void main() {
         V,
         scene_uniforms.light_color.rgb,
         albedo
-    );
+    ) * sunVisibility(); // ЛР4: умножаем вклад направленного света на видимость; ambient, point lights и spot lights этой картой не затеняются.
 
     for (uint i = 0; i < scene_uniforms.light_counts.x; ++i) {
         vec3 to_light =

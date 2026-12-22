@@ -389,7 +389,7 @@ Context context;
 bool initialize(GLFWwindow* const window) {
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0)) // ЛР4: требуем Vulkan 1.3 вместо 1.1, поскольку теневой проход использует core-команды Dynamic Rendering.
 				 .request_validation_layers()
 				 .build();
 
@@ -406,7 +406,13 @@ bool initialize(GLFWwindow* const window) {
 
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
-	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
+	const VkPhysicalDeviceVulkan13Features features13{ // ЛР4: описываем обязательную возможность Vulkan 1.3, которую необходимо поддержать и включить на выбранном устройстве.
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, // ЛР4: sType задаёт структуру набора возможностей именно Vulkan 1.3 для vk-bootstrap.
+        .dynamicRendering = VK_TRUE, // ЛР4: включаем dynamicRendering для vkCmdBeginRendering/vkCmdEndRendering без отдельного render pass карты теней.
+    }; // ЛР4: завершаем список требуемых features; остальные возможности этой структуры не запрашиваются.
+
+	auto pds_result = pds.set_required_features_13(features13) // ЛР4: отбираем физическое устройство с требуемыми Vulkan 1.3 features, чтобы команды теневого прохода были доступны.
+                         .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete) // ЛР4: сохраняем предпочтение дискретного GPU после добавления обязательного требования dynamicRendering.
 						 .require_present()
 						 .select();
 	if (!pds_result) {
